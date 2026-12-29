@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 import tkinter as tk
 from collections import Counter, deque
 from datetime import datetime
@@ -309,6 +310,13 @@ class App:
         self.last.pack(side="right", padx=9)
         self.collapse = button(bar, "收起设置", self.toggle_editor, "Top.TButton")
         self.collapse.pack(side="right")
+
+        source_url = "https://github.com/feeday/hf-download"
+        source_link = label(bar, "开源：" + source_url, "#bcd1e4", (*SMALL, "underline"),
+                            cursor="hand2", takefocus=True)
+        source_link.pack(side="left", padx=(14, 0))
+        source_link.bind("<Button-1>", lambda _e: webbrowser.open(source_url))
+        source_link.bind("<Return>", lambda _e: webbrowser.open(source_url))
 
     def toggle_editor(self):
         if self.editor.winfo_manager():
