@@ -1,0 +1,31 @@
+name: Build Windows EXE
+on:
+  push:
+    branches: [main]
+    paths: ['**.py', 'build.ps1', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Run tests, build GUI and smoke-test the one-file EXE
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HF-Download-Windows-x64
+          path: dist/HF-Download.exe
+          if-no-files-found: error
+          compression-level: 0
