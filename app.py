@@ -15,13 +15,15 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from hub import (CATEGORIES, KINDS, LANGS, MIRROR, OFFICIAL, ZONOS, Filter, Hub,
-                 Stopped, endpoint, friendly, parse_targets, scan, search_many, tokens)
+from manifest import load_manifest
+from hub import (AUTO, RequestLimits, listed_sources, site_choice, CATEGORIES, KINDS, LANGS, MIRROR, OFFICIAL, ZONOS, Filter, Hub,
+                 Stopped, friendly, parse_targets, scan, search_many, tokens)
 from transfer import export_files, load_queue, output_root, run_batch, save_queue, write_csv, write_json
 
-VERSION = "1.0"
+VERSION = "1.1"
+SIX_LIST = Path(__file__).parent / "presets" / "ZONOS3-six.csv"
 PAGE = 400
 NAVY, INK, SUB = "#122943", "#172f49", "#50667d"
 BG, WHITE, LINE = "#eef3f8", "#ffffff", "#d7e1eb"
@@ -217,6 +219,10 @@ class App:
         self.queuefile = self.storage / "last-task.json"
         self.log_lines = deque(maxlen=3000)
         self.events = queue.Queue()
+        self.limits = RequestLimits(lambda msg: self.events.put(("status", msg)))
+        self.imported, self.import_hits = None, {}
+        self.actual_host = tk.StringVar()
+        self.scan_hosts = ""
         self.stop = threading.Event()
         self.busy, self.closing = "", False
         self.pending_filter = None
@@ -226,13 +232,13 @@ class App:
         self.page, self.sorting, self.direction = 0, "", False
         self.scanned_source = None
         self.has_previous = self.queuefile.is_file()
-        self.site, self.kind = tk.StringVar(value=OFFICIAL), tk.StringVar(value="数据集")
+        self.site, self.kind = tk.StringVar(value=AUTO), tk.StringVar(value="数据集")
         self.folder = tk.StringVar(value=str(Path.home() / "Downloads" / "HF"))
         self.token, self.inc, self.exc, self.suffix = [tk.StringVar() for _ in range(4)]
         self.category, self.mode = tk.StringVar(value=CATEGORIES[0]), tk.StringVar(value="任一命中")
         self.boundary = tk.BooleanVar()
         self.workers, self.limit, self.tries = tk.StringVar(value="3"), tk.StringVar(value="0"), tk.StringVar(value="6")
-        self.status = tk.StringVar(value="下载站点支持直接输入自定义镜像地址。扫描只获取文件清单，不会下载文件。")
+        self.status = tk.StringVar(value="粘贴链接后扫描，或点「导入清单」读取 CSV / XLSX，直接下载勾选项。")
         self.counts, self.pages, self.task_info = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.settings()
         icon = Path(__file__).parent / "build" / "hf.ico"
@@ -251,13 +257,20 @@ class App:
         self.filters()
         self.footer()
         self.listing()
+        self.site.trace_add("write", self.update_source)
+        self.urls.bind("<<Modified>>", self.address_changed)
+        self.update_source()
         for var in (self.inc, self.exc, self.suffix, self.category, self.mode, self.boundary):
             var.trace_add("write", self.filter_changed)
         self.refresh()
         self.controls()
         root.after(100, self.poll)
         root.bind("<Control-Return>", lambda e: self.start_scan() if not self.busy else None)
-        if self.has_previous:
+        if "--self-test" not in sys.argv and ("--six" in sys.argv or (
+                getattr(sys, "frozen", False) and "zonos3" in Path(sys.executable).stem.lower())):
+            subset = "supplement" if "zonos3-36" in Path(sys.executable).stem.lower() else "all"
+            root.after(150, lambda: self.six_preset(subset))
+        elif self.has_previous:
             root.after(350, self.offer_restore)
 
     def settings(self, save=False):
@@ -267,10 +280,13 @@ class App:
         try:
             if save:
                 data = {key: getattr(self, key).get() for key in fields}
-                data["site"] = endpoint(data["site"])
+                data["site"] = site_choice(data["site"])
+                data["version"] = VERSION
                 write_json(path, data)
             elif path.exists():
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if not data.get("version") and data.get("site") == OFFICIAL:
+                    data["site"] = AUTO
                 for key in fields:
                     if isinstance(data.get(key), str):
                         getattr(self, key).set(data[key])
@@ -314,10 +330,12 @@ class App:
         bar.pack(fill="x", pady=(0, 6))
         label(bar, "仓库地址", INK, BOLD).pack(side="left")
         self.hint = label(bar, "每行一个", SUB, SMALL)
-        for name, action in (("清空", self.clear), ("导入 TXT", self.import_txt),
-                             ("ZONOS3 示例", self.preset), ("在线搜索", lambda: SearchDialog(self))):
+        for name, action in (("清空", self.clear), ("导入清单", self.import_list),
+                             ("ZONOS3 ▾", self.presets_menu), ("在线搜索", lambda: SearchDialog(self))):
             b = button(bar, name, action, "Soft.TButton" if name == "在线搜索" else "TButton")
             b.pack(side="right", padx=(5, 0))
+            if name.startswith("ZONOS3"):
+                self.preset_button = b
             self.lockables.append(b)
         self.hint.pack(side="left", fill="x", expand=True, padx=5)
         bar.bind("<Configure>", lambda ev: self.hint.configure(text="每行一个" if ev.width > 515 else ""))
@@ -330,7 +348,7 @@ class App:
         scroll.pack(side="right", fill="y")
         self.urls.pack(fill="both", expand=True)
         right.grid_columnconfigure(1, weight=1)
-        self.site_field = field(right, "下载站点", combo(right, self.site, (OFFICIAL, MIRROR), 15, True), 0, 0)
+        self.site_field = field(right, "下载站点", combo(right, self.site, (AUTO, MIRROR, OFFICIAL), 15, True), 0, 0)
         label(right, "ID 类型", SUB, SMALL).grid(row=0, column=2, padx=(0, 7))
         self.kind_field = combo(right, self.kind, tuple(KINDS.values()), 7)
         self.kind_field.grid(row=0, column=3, sticky="ew")
@@ -339,10 +357,12 @@ class App:
         choose.grid(row=1, column=2, sticky="ew", padx=(0, 6))
         button(right, "打开目录", self.open_folder).grid(row=1, column=3, sticky="ew")
         self.token_field = field(right, "Token", entry(right, self.token, 14, show="*"), 2, 0)
-        label(right, "原站可选，不保存", SUB, SMALL).grid(row=2, column=2, columnspan=2, sticky="w")
+        label(right, color=TEAL, font=SMALL, textvariable=self.actual_host, width=16).grid(
+            row=2, column=2, columnspan=2, sticky="w")
+        self.token_field.bind("<FocusIn>", lambda e: self.status.set("Token 可留空，仅限原站使用，不会保存到本地。"))
         self.lockables += [self.urls, self.site_field, self.kind_field, self.folder_field, choose, self.token_field]
         self.site_field.bind("<<ComboboxSelected>>", lambda e: self.status.set("已选择下载站点  " + self.site.get()))
-        self.site_field.bind("<FocusIn>", lambda e: self.status.set("可选原站、hf-mirror，或直接输入自定义镜像地址，例如 https://example.org。"))
+        self.site_field.bind("<FocusIn>", lambda e: self.status.set("自动模式跟随链接，手动选择或输入站点可统一指定下载来源。"))
         self.urls.bind("<FocusIn>", lambda e: self.status.set("支持完整链接或 作者/仓库名 。完整链接自动识别类型，简写按右侧「ID 类型」解析。"))
 
     def filters(self):
@@ -369,7 +389,7 @@ class App:
         self.lockables += [a, b, c, d, e, f, clear]
         for widget in [a, b, e]:
             widget.bind("<FocusIn>", lambda event: self.status.set(
-                "在完整文件路径中搜索，筛选变化会重新勾选全部匹配项。后缀示例：.parquet, .jsonl, .tar.gz"))
+                "在完整文件路径中搜索。导入表格时保留选项，扫描结果默认全选匹配。后缀示例：.parquet, .tar"))
 
     def footer(self):
         panel = frame(self.root, padx=16, pady=9)
@@ -453,10 +473,35 @@ class App:
         self.log(reason)
         messagebox.showerror("操作未完成", reason, parent=self.root)
 
-    def hub(self, stop):
+    def address_changed(self, _):
+        if self.urls.edit_modified():
+            self.urls.edit_modified(False)
+            self.update_source()
+
+    def update_source(self, *_):
+        try:
+            choice = site_choice(self.site.get())
+            sources = listed_sources(self.signature()[0]) if choice == AUTO else {choice}
+            if len(sources) > 1:
+                self.actual_host.set("按链接分别连接")
+            else:
+                host = urlsplit(next(iter(sources), OFFICIAL)).netloc
+                self.actual_host.set(host if len(host) <= 17 else host[:15] + "…")
+        except ValueError:
+            self.actual_host.set("请填写站点地址")
+
+    def hub(self, stop, *, scanning=False, sources=None):
+        if sources is None:
+            sources = listed_sources(self.signature()[0])
         return Hub(self.site.get(), self.token.get(), stop,
                    -1 if self.tries.get() == "不限" else int(self.tries.get()),
-                   lambda msg: self.events.put(("notice", msg)))
+                   lambda msg: self.events.put(("notice", msg)), timeout=15 if scanning else 35,
+                   sources=sources, limits=self.limits)
+
+    @staticmethod
+    def source_names(hub, records):
+        choices = {record.source for record in records}
+        return "、".join(sorted({hub.for_source(src).site for src in choices}))
 
     def signature(self):
         return self.urls.get("1.0", "end-1c").strip(), self.kind.get()
@@ -469,19 +514,93 @@ class App:
         self.urls.see("end")
         self.status.set("仓库列表已更新，请点击「扫描文件」。")
 
-    def import_txt(self):
-        path = filedialog.askopenfilename(filetypes=[("仓库列表", "*.txt"), ("所有文件", "*.*")])
+    def import_list(self):
+        path = filedialog.askopenfilename(title="导入文件清单或 TXT 仓库列表", filetypes=[
+            ("下载清单或仓库列表", "*.csv *.xlsx *.tsv *.txt"), ("下载清单", "*.csv *.xlsx *.tsv"),
+            ("仓库列表", "*.txt")])
         if not path:
             return
         try:
+            if Path(path).suffix.lower() != ".txt":
+                self.import_table(path)
+                return
             data = Path(path).read_bytes()
             try:
                 text = data.decode("utf-8-sig")
             except UnicodeDecodeError:
                 text = data.decode("gb18030")
+            # Only the exact published directory lists use the bundled index.
+            # Ordinary TXT files still open for a live scan.
+            if "ZONOS3-dataset" in text and SIX_LIST.exists():
+                files = load_manifest(SIX_LIST)[0]
+                supplied = {line.strip().strip('"').rstrip("/") for line in text.splitlines() if line.strip()}
+                for mode in ("supplement", "audio", "paired", "all"):
+                    if supplied == set(self.directory_links(self.subset(files, mode))):
+                        self.six_preset(mode)
+                        return
+            if self.imported is not None:
+                if not messagebox.askyesno("导入仓库列表", "用 TXT 中的地址替换当前清单？已下载文件会保留。"):
+                    return
+                self.clear()
+                self.reset_filter()
             self.append(text.splitlines())
         except Exception as exc:
             self.fail(exc)
+
+    def show_repos(self, files):
+        lines = []
+        for kind, repo, rev, source in dict.fromkeys((f.kind, f.repo, f.rev, f.source) for f in files):
+            if not source and rev == "main":
+                lines.append(f"{kind}:{repo}")
+            else:
+                url = (source or OFFICIAL) + ("/datasets/" if kind == "dataset" else "/") + repo
+                lines.append(url if rev == "main" else url + "/tree/" + quote(rev, safe=""))
+        self.append(lines)
+        self.update_source()
+
+    @staticmethod
+    def directory_links(files):
+        return list(dict.fromkeys(
+            f"{f.source}/datasets/{f.repo}/tree/main/{quote(f.path.rsplit('/', 1)[0])}" for f in files))
+
+    @staticmethod
+    def subset(files, mode):
+        if mode == "all":
+            return files
+        paired = [f for f in files if f.repo != ZONOS[-1]]
+        if mode == "paired":
+            return paired
+        if mode == "audio":
+            return [f for f in paired if f.path.startswith("data/")]
+        if mode == "supplement":
+            return [f for f in paired if f.path.startswith(("data/", "overlay/"))]
+        raise ValueError("未知预设")
+
+    def import_table(self, path, mode=None):
+        files, selected, hits = load_manifest(path, "dataset" if self.kind.get() == "数据集" else "model")
+        if mode:
+            original = dict(zip(files, hits.values()))
+            files = self.subset(files, mode)
+            files.sort(key=lambda f: not f.path.startswith("data/") if mode != "all" else False)
+            selected, hits = set(range(len(files))), {k: original[f] for k, f in enumerate(files)}
+        if self.signature()[0] and not messagebox.askyesno("导入清单", "替换当前输入和预览？下载目录和已有文件会保留。"):
+            return
+        self.clear()
+        self.reset_filter()
+        if mode:
+            self.append(self.directory_links(files))
+            self.urls.see("1.0")
+            self.update_source()
+        else:
+            self.show_repos(files)
+        self.files, self.imported, self.import_hits = files, selected, hits
+        self.scanned_source = self.signature()
+        self.apply_filter()
+        msg = (f"已读取 {len(files):,} 行，勾选 {len(selected):,} 个 · {size_str(self.selected_size())}。"
+               "无需扫描，核对后点击「下载所选」。要下载全部可点「全选匹配」。")
+        self.status.set(msg)
+        self.log(f"{Path(path).name}   {msg}")
+        return True
 
     def select_directory(self):
         path = filedialog.askdirectory(title="选择保存目录")
@@ -506,6 +625,7 @@ class App:
     def clear(self):
         self.urls.delete("1.0", "end")
         self.files, self.errors, self.stats, self.scanned_source = [], [], {}, None
+        self.imported, self.import_hits = None, {}
         self.progress["value"] = 0
         self.task_info.set("")
         self.start_btn.config(text="下载所选")
@@ -519,13 +639,49 @@ class App:
         self.boundary.set(False)
         self.mode.set("任一命中")
 
+    def presets_menu(self):
+        if not hasattr(self, "menu"):
+            self.menu = tk.Menu(self.root, tearoff=False, font=FONT)
+            self.menu.add_command(label="已有标注 · 补 33 个音频包和 3 个配套表",
+                                  command=lambda: self.six_preset("supplement"))
+            self.menu.add_command(label="只下载 33 个音频包", command=lambda: self.six_preset("audio"))
+            self.menu.add_command(label="指定六语 · 全部 375 个文件，免扫描", command=self.six_preset)
+            self.menu.add_command(label="泰语和越南语 · 音频与转写 69 个文件，免扫描",
+                                  command=lambda: self.six_preset("paired"))
+            self.menu.add_command(label="原始示例 · 扫描多语种，默认只选标注候选", command=self.preset)
+        button_ = self.preset_button
+        try:
+            self.menu.tk_popup(button_.winfo_rootx(), button_.winfo_rooty() + button_.winfo_height())
+        finally:
+            self.menu.grab_release()
+
+    def six_preset(self, mode="all"):
+        if self.busy:
+            return
+        try:
+            if not self.import_table(SIX_LIST, mode):
+                return
+        except Exception as exc:
+            self.fail(exc)
+            return
+        if mode in ("supplement", "audio"):
+            suffix = "和 3 个配套表" if mode == "supplement" else ""
+            self.status.set(f"已选泰语 7 个、越南语 26 个音频包{suffix}。无需扫描，确认目录后点击「下载所选」。")
+            self.log("音频位于 data 目录，解开 TAR 包即可看到 OPUS 音频和 JSON 标注。")
+            return
+        if mode == "paired":
+            self.status.set("已选泰语和越南语 33 个音频包、33 个标注文件和 3 个配套表，可直接下载。")
+            return
+        self.status.set("粤语、泰语、马来语、越南语、印尼语已全选，闽南语未找到独立配置。无需扫描，点击「下载所选」。")
+        self.log("六语清单含泰语、越南语音频包，另三种语言仅有标注与配套表。未找到闽南语独立配置。")
+
     def preset(self):
         if self.signature()[0] and not messagebox.askyesno("载入示例", "用 ZONOS3 的 4 个数据集及语种筛选条件替换当前输入？"):
             return
         self.clear()
         self.reset_filter()
         self.kind.set("数据集")
-        self.append(list(ZONOS))
+        self.append([f"{MIRROR}/datasets/{repo}" for repo in ZONOS])
         self.urls.see("1.0")
         self.inc.set(LANGS)
         self.boundary.set(True)
@@ -542,13 +698,18 @@ class App:
         if self.pending_filter:
             self.root.after_cancel(self.pending_filter)
             self.pending_filter = None
-        filt = Filter(self.inc.get(), self.exc.get(), self.suffix.get(), self.category.get(),
-                      self.mode.get() == "全部命中", self.boundary.get())
-        self.hits = {i: hit for i, f in enumerate(self.files) if (hit := filt.match(f)) is not None}
+        self.active_filter = Filter(self.inc.get(), self.exc.get(), self.suffix.get(), self.category.get(),
+                                    self.mode.get() == "全部命中", self.boundary.get())
+        self.hits = {i: hit or self.import_hits.get(i, "") for i, f in enumerate(self.files)
+                     if (hit := self.active_filter.match(f)) is not None}
         self.matched = list(self.hits)
         self.chosen = set(self.matched)
+        if self.imported is not None:
+            self.chosen.intersection_update(self.imported)
         self.page, self.sorting = 0, ""
-        if self.files:
+        if self.imported is not None:
+            self.status.set("筛选只在导入清单内生效，保留选择列和手动勾选。点「全选匹配」可全选当前结果。")
+        elif self.files:
             self.status.set(f"已勾选全部 {len(self.matched):,} 个匹配文件。修改筛选条件会重新勾选。")
         self.refresh()
         self.controls()
@@ -557,7 +718,8 @@ class App:
         return sum(self.files[i].size for i in self.chosen)
 
     def counts_update(self):
-        self.counts.set(f"扫描 {len(self.files):,}    匹配 {len(self.matched):,}    已选 {len(self.chosen):,}  ·  {size_str(self.selected_size())}")
+        origin = "导入" if self.imported is not None else "扫描"
+        self.counts.set(f"{origin} {len(self.files):,}    匹配 {len(self.matched):,}    已选 {len(self.chosen):,}  ·  {size_str(self.selected_size())}")
 
     def choose(self, mode):
         if self.busy:
@@ -568,6 +730,9 @@ class App:
             self.chosen = set(self.matched)
         else:
             self.chosen.symmetric_difference_update(self.matched)
+        if self.imported is not None:
+            self.imported.difference_update(self.matched)
+            self.imported.update(self.chosen)
         self.refresh()
         self.controls()
 
@@ -630,6 +795,8 @@ class App:
         if not self.busy:
             for i in indices:
                 self.chosen.symmetric_difference_update({i})
+                if self.imported is not None:
+                    self.imported.symmetric_difference_update({i})
                 self.update_row(i)
             self.counts_update()
             self.controls()
@@ -651,9 +818,14 @@ class App:
         i = int(row)
         f = self.files[i]
         state, _, error = self.stats.get(i, ("待下载", 0, ""))
+        try:
+            site = self.hub(threading.Event()).for_source(f.source).site
+        except ValueError as exc:
+            self.fail(exc)
+            return
         show_text(self.root, "文件详情", f"{f.repo}  ·  {f.rev}\n{f.path}\n\n{size_str(f.size)}  ·  {f.size:,} 字节\n"
                   f"{f.category}  ·  {state}\n{error}\n\n{Path(self.folder.get()) / f.relative}\n\n"
-                  f"{f.url(self.site.get())}\n\n{f.sha256 or f.oid}")
+                  f"{f.url(site)}\n\n{f.sha256 or f.oid}")
 
     def export(self):
         if self.pending_filter:
@@ -716,11 +888,14 @@ class App:
     def start_scan(self):
         if self.busy:
             return
+        if self.imported is not None and self.signature() == self.scanned_source:
+            if not messagebox.askyesno("清单可直接下载", "导入的文件已可直接下载，重新扫描会丢失当前勾选并读取整个仓库。仍要重新扫描吗？", default="no"):
+                return
         if self.pending_filter:
             self.apply_filter()
         self.stop = threading.Event()
         try:
-            hub = self.hub(self.stop)
+            hub = self.hub(self.stop, scanning=True)
             text, kind = self.signature()
             targets = parse_targets(text, "dataset" if kind == "数据集" else "model", hub.site)
         except ValueError as exc:
@@ -728,10 +903,33 @@ class App:
             return
         self.scanned_source = self.signature()
         self.files, self.stats, self.errors = [], {}, []
+        self.imported, self.import_hits = None, {}
         self.apply_filter()
         self.start_btn.config(text="下载所选")
-        self.log(f"扫描 {len(targets)} 个仓库或路径 · {hub.site}")
-        self.launch("scan", lambda: scan(hub, targets, lambda s: self.events.put(("status", s))))
+        self.scan_hosts = self.source_names(hub, targets)
+        self.log(f"扫描 {len(targets)} 个仓库或路径 · {self.scan_hosts}")
+        self.launch("scan", lambda: scan(hub, targets, lambda s: self.events.put(("status", s)),
+                                         lambda files: self.events.put(("partial", files))))
+
+    def partial_scan(self, files):
+        start = len(self.files)
+        self.files.extend(files)
+        old = len(self.matched)
+        for i, file in enumerate(files, start=start):
+            hit = self.active_filter.match(file)
+            if hit is not None:
+                self.hits[i] = hit
+                self.matched.append(i)
+                self.chosen.add(i)
+        if old < (self.page + 1) * PAGE and len(self.matched) != old:
+            self.refresh()
+        else:
+            self.counts_update()
+            n_pages = max(1, math.ceil(len(self.matched) / PAGE))
+            self.pages.set(f"第 {self.page + 1} / {n_pages} 页")
+            self.next_btn.config(state="normal" if self.page + 1 < n_pages else "disabled")
+        if not self.matched:
+            self.empty.config(text=f"已读取 {len(self.files):,} 个文件，当前条件暂无匹配，正在继续扫描…")
 
     def finish_scan(self, result):
         self.files, self.errors = result or ([], [])
@@ -742,9 +940,9 @@ class App:
         msg = f"{title}，共 {len(self.files):,} 个文件，匹配 {len(self.matched):,} 个。"
         if self.errors:
             msg += f"有 {len(self.errors)} 项错误，详见操作记录。"
-        self.status.set(msg)
+        self.status.set(f"{msg}   {self.scan_hosts}")
         self.log(msg)
-        if self.errors and not self.closing:
+        if self.errors and not self.closing and not self.stop.is_set():
             messagebox.showwarning("扫描有错误", msg + "\n\n" + "\n".join("  ".join(r) for r in self.errors[:3]))
 
     def begin(self, failed=False):
@@ -761,7 +959,8 @@ class App:
             return
         self.stop = threading.Event()
         try:
-            hub = self.hub(self.stop)
+            hub = self.hub(self.stop, sources={self.files[i].source for i in ids})
+            servers = self.source_names(hub, (self.files[i] for i in ids))
             folder = self.folder.get().strip().strip('"')
             if not folder or not Path(folder).expanduser().is_absolute():
                 raise ValueError("请选择保存目录，或输入绝对路径。")
@@ -783,25 +982,25 @@ class App:
         warning = f"\n有 {len(self.errors)} 项扫描错误，本次仅包含已列出的文件。\n" if self.errors else ""
         if failed:
             warning += "\n重试范围包括当前筛选隐藏的失败项。\n"
-        if not messagebox.askyesno(title, f"{len(ids):,} 个文件，共 {size_str(total)}\n\n站点  {hub.site}\n目录  {folder}\n"
+        if not messagebox.askyesno(title, f"{len(ids):,} 个文件，共 {size_str(total)}\n\n站点  {servers}\n目录  {folder}\n"
                                    f"{warning}\n已完成文件会校验并跳过。未完成文件将自动续传。\n\n现在开始吗？"):
             return
         items = [(i, self.files[i]) for i in ids]
         try:
             root.mkdir(parents=True, exist_ok=True)
-            save_queue(self.queuefile, hub.site, folder, (item for _, item in items))
+            save_queue(self.queuefile, hub.choice, folder, (item for _, item in items))
             self.has_previous = True
         except OSError as exc:
             self.fail(exc)
             return
         self.batch, self.total, self.completed, self.done_bytes = ids, total, 0, 0
         self.rate_time, self.rate_bytes, self.speed = time.monotonic(), 0, 0
-        self.out, self.batch_site, self.batch_folder = root, hub.site, folder
+        self.out, self.batch_site, self.batch_folder = root, hub.choice, folder
         for i in ids:
             self.stats[i] = ("等待中", 0, "")
         self.refresh()
         self.status.set("正在连接下载站点…")
-        self.log(f"开始下载 {len(ids):,} 个文件 · {size_str(total)} · {hub.site} · {folder}")
+        self.log(f"开始下载 {len(ids):,} 个文件 · {size_str(total)} · {servers} · {folder}")
         seen = {}
 
         def report(i, done, state, error):
@@ -896,8 +1095,7 @@ class App:
         self.site.set(site)
         self.folder.set(folder)
         self.token.set("")
-        self.append([f"{f.kind}:{f.repo}" if f.rev == "main" else
-                     f"{OFFICIAL}/{'datasets/' if f.kind == 'dataset' else ''}{f.repo}/tree/{quote(f.rev, safe='')}" for f in files])
+        self.show_repos(files)
         self.files = files
         self.scanned_source = self.signature()
         self.apply_filter()
@@ -907,7 +1105,7 @@ class App:
     def cancel(self):
         self.stop.set()
         self.pause.config(state="disabled")
-        self.status.set("正在等待网络操作结束，已保存的断点会保留…")
+        self.status.set("正在停止扫描…" if self.busy == "scan" else "等待当前数据块结束，已保存的断点会保留…")
 
     def poll(self):
         deadline = time.monotonic() + .045
@@ -920,6 +1118,8 @@ class App:
                 self.status.set(data)
                 if kind == "notice":
                     self.log(data)
+            elif kind == "partial":
+                self.partial_scan(data)
             elif kind == "item":
                 self.item_update(data)
             elif kind in ("end", "error"):
@@ -962,8 +1162,18 @@ def main():
             app.preset()
             root.update()
             targets = parse_targets(app.signature()[0])
-            if len(targets) != 4 or app.category.get() != "标注候选":
+            if len(targets) != 4 or app.category.get() != "标注候选" or app.hub(app.stop).site != MIRROR:
                 raise RuntimeError("preset check failed")
+            app.clear()
+            app.six_preset()
+            root.update()
+            if len(app.chosen) != 375 or app.selected_size() != 53750449263:
+                raise RuntimeError("six-language manifest check failed")
+            app.clear()
+            app.six_preset("supplement")
+            root.update()
+            if len(app.chosen) != 36 or app.selected_size() != 49366306472:
+                raise RuntimeError("audio supplement check failed")
             app.close()
         return
     app = App(root)

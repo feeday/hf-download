@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
+import queue
 import re
 import ssl
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+AUTO = "自动跟随链接"
 OFFICIAL = "https://huggingface.co"
 MIRROR = "https://hf-mirror.com"
 ZONOS = tuple("Zyphra/ZONOS3-dataset-" + part for part in ("cc0", "cc-by", "cc-by-sa", "labels"))
@@ -45,6 +50,25 @@ def endpoint(value):
         raise ValueError("下载站点应为 http(s)://域名，可带端口和路径，不含账号、参数或片段。")
     _ = parts.port  # Check the port before starting a task.
     return value
+
+
+def site_choice(value):
+    return AUTO if value.strip() == AUTO else endpoint(value)
+
+
+def source_of(line):
+    """Only the two recognised public services can be selected by pasted input."""
+    line = re.sub(r"^(?:dataset|model|数据集|模型):\s*", "", line.strip().strip('"'), flags=re.I)
+    host = line.split("://", 1)[-1].split("/", 1)[0].lower().split(":")[0]
+    if host in ("huggingface.co", "www.huggingface.co", "hf.co"):
+        return OFFICIAL
+    if host == "hf-mirror.com":
+        return MIRROR
+    return ""
+
+
+def listed_sources(text):
+    return {site for line in text.splitlines() if (site := source_of(line))}
 
 
 def safe_parts(value):
@@ -110,7 +134,7 @@ def parse_target(line, default="dataset", site=OFFICIAL):
         safe_parts(subpath)
     if not rev or any(x in ("", ".", "..") for x in rev.split("/")) or "\\" in rev:
         raise ValueError("版本号或分支名不正确。")
-    return Target(default, repo, rev, subpath, single)
+    return Target(default, repo, rev, subpath, single, source_of(line))
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +144,7 @@ class Target:
     rev: str = "main"
     subpath: str = ""
     single: bool = False
+    source: str = field(default="", compare=False)
 
     @property
     def label(self):
@@ -149,9 +174,12 @@ class RemoteFile:
     size: int
     sha256: str = ""
     oid: str = ""
+    source: str = field(default="", compare=False)
 
     def __post_init__(self):
         validate_repo(self.repo)
+        if self.source not in ("", OFFICIAL, MIRROR):
+            raise ValueError("清单的来源站点不受支持，请手动指定自定义站点。")
         if self.kind not in KINDS or not isinstance(self.size, int) or self.size < 0:
             raise ValueError("文件类型或字节数不正确。")
         if not self.rev or any(p in ("", ".", "..") for p in self.rev.split("/")):
@@ -253,14 +281,70 @@ def friendly(exc):
         message = {401: "需要登录或 Token 无效", 403: "无权访问或链接已过期，请核对授权或站点",
                    404: "仓库、版本或文件不存在，或站点尚未同步", 429: "站点限流，请稍后重试"}
         return f"HTTP {exc.code}  " + message.get(exc.code, str(exc.reason))
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, TimeoutError) or getattr(reason, "winerror", None) == 10060:
+        return "连接超时，请检查网络或切换下载站点"
     if isinstance(exc, URLError):
         return f"连接失败：{exc.reason}"
     return str(exc) or type(exc).__name__
 
 
+def retry_after(header):
+    header = header.strip()
+    if header.isdigit():
+        return int(header)
+    try:
+        return max(0, math.ceil(parsedate_to_datetime(header).timestamp() - time.time()))
+    except (OverflowError, TypeError, ValueError):
+        return 0
+
+
+class RequestLimits:
+    """One host's Retry-After applies to all its workers, including new jobs."""
+    def __init__(self, countdown=None, clock=time.monotonic):
+        self.lock = threading.Lock()
+        self.clock = clock
+        self.next_request, self.cooldown, self.reported = {}, {}, {}
+        self.countdown = countdown or (lambda msg: None)
+
+    def defer(self, site, seconds):
+        host = urlsplit(site).netloc
+        with self.lock:
+            self.cooldown[host] = max(self.cooldown.get(host, 0), self.clock() + seconds)
+
+    def wait(self, site, api, stop):
+        host = urlsplit(site).netloc
+        spacing = (1.5 if api else .45) if host == "hf-mirror.com" else 0
+        while True:
+            checkpoint(stop)
+            with self.lock:
+                now = self.clock()
+                remaining = self.cooldown.get(host, 0) - now
+                delay = max(remaining, self.next_request.get(host, 0) - now)
+                if delay <= 0:
+                    self.next_request[host] = now + spacing
+                    self.reported.pop(host, None)
+                    return
+                seconds = math.ceil(remaining)
+                if seconds > 0 and self.reported.get(host) != seconds:
+                    self.reported[host] = seconds
+                    self.countdown(f"{host}  ·  HTTP 429 限流，本站暂停新请求，剩余 {seconds} 秒")
+            if stop.wait(min(delay, 1)):
+                raise Stopped
+
+
 class Hub:
-    def __init__(self, site=OFFICIAL, token="", stop=None, retries=6, notify=None, timeout=35):
-        self.site, self.token = endpoint(site), token.strip()
+    def __init__(self, site=OFFICIAL, token="", stop=None, retries=6, notify=None, timeout=35, sources=(), limits=None):
+        self.choice = site_choice(site)
+        sources = set(sources) - {""}
+        if sources - {OFFICIAL, MIRROR}:
+            raise ValueError("自定义站点请在下载站点栏手动输入。")
+        self.site = self.choice
+        if self.choice == AUTO:
+            self.site = MIRROR if sources == {MIRROR} else OFFICIAL
+        self.token = token.strip()
+        if self.token and self.choice == AUTO and MIRROR in sources:
+            raise ValueError("镜像链接不能使用 Token。请清空 Token 或手动选择原站。")
         if self.token and self.site != OFFICIAL:
             raise ValueError("为保护账号，Token 仅可用于原站。切换到镜像前请清空 Token。")
         if self.token and not re.fullmatch(r"[A-Za-z0-9_-]+", self.token):
@@ -268,12 +352,21 @@ class Hub:
         self.stop = stop or threading.Event()
         self.retries, self.notify, self.timeout = retries, notify or (lambda msg: None), timeout
         self._local = threading.local()
+        self.limits = limits or RequestLimits()
+
+    def for_source(self, source):
+        if self.choice != AUTO or not source or self.site == source:
+            return self
+        if source not in (OFFICIAL, MIRROR):
+            raise ValueError("无法自动识别该站点。")
+        return Hub(source, self.token, self.stop, self.retries, self.notify, self.timeout, limits=self.limits)
 
     def open(self, url, offset=0):
         checkpoint(self.stop)
         if not url.startswith(self.site + "/"):
             raise ValueError("请求地址与下载站点不符。")
-        headers = {"User-Agent": "HF-Download/1.0", "Accept-Encoding": "identity"}
+        self.limits.wait(self.site, url.startswith(self.site + "/api/"), self.stop)
+        headers = {"User-Agent": "HF-Download/1.1", "Accept-Encoding": "identity"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         if offset:
@@ -294,9 +387,10 @@ class Hub:
                     exc.close()
                     if exc.code not in (408, 425, 429, 500, 502, 503, 504, 507, 509) and not 520 <= exc.code <= 599:
                         raise
-                    header = exc.headers.get("Retry-After", "")
-                    if header.isdigit():
-                        wait = min(600, int(header))
+                    wait = retry_after(exc.headers.get("Retry-After", ""))
+                    if exc.code == 429:
+                        wait = max(wait, min(120, 10 * 2 ** min(4, attempt)))
+                        self.limits.defer(self.site, wait)
                 if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
                     raise
                 checkpoint(self.stop)
@@ -304,8 +398,9 @@ class Hub:
                     raise
                 wait = max(wait, min(60, 2 ** min(attempt, 6)))
                 attempt += 1
-                self.notify(f"{label} · {friendly(exc)}，{wait} 秒后第 {attempt} 次重试")
-                if self.stop.wait(wait):
+                self.notify(f"{urlsplit(self.site).netloc} · {friendly(exc)}，{wait} 秒后第 {attempt} 次重试 · {label}")
+                # A 429 is handled by the shared gate on the next request.
+                if not (isinstance(exc, HTTPError) and exc.code == 429) and self.stop.wait(wait):
                     raise Stopped from None
 
     def json_page(self, url, label):
@@ -318,7 +413,30 @@ class Hub:
                 if not isinstance(data, list):
                     raise ValueError("接口应返回文件或仓库列表，请检查下载站点。")
                 return data, response.headers.get("Link", "")
-        return self.retry(request, label)
+        # Connecting sockets cannot be cancelled portably on Windows. Let the
+        # scan stop promptly and discard a late response from the old request.
+        result = queue.Queue(maxsize=1)
+
+        def read_page():
+            try:
+                result.put(request())
+            except Exception as exc:
+                result.put(exc)
+
+        def interruptible():
+            checkpoint(self.stop)
+            threading.Thread(target=read_page, daemon=True).start()
+            while True:
+                checkpoint(self.stop)
+                try:
+                    value = result.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                checkpoint(self.stop)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        return self.retry(interruptible, label)
 
     def search(self, kind, term, limit=50):
         if kind not in KINDS or not term.strip():
@@ -350,7 +468,8 @@ class Hub:
                 lfs = row.get("lfs") or {}
                 try:
                     item = RemoteFile(target.kind, target.repo, target.rev, path, row["size"],
-                                      lfs.get("oid", ""), "" if lfs else row.get("oid", ""))
+                                      lfs.get("oid", ""), "" if lfs else row.get("oid", ""),
+                                      target.source or (self.site if self.choice == AUTO else ""))
                 except ValueError as exc:
                     if target.single or not problem:
                         raise
@@ -369,13 +488,25 @@ class Hub:
             raise ValueError(f"找不到文件：{target.subpath}")
 
 
-def scan(hub, targets, update):
+def scan(hub, targets, update, on_batch=None):
     results, seen, errors = [], {}, []
+    published = 0
+
+    def publish():
+        nonlocal published
+        if on_batch and len(results) > published:
+            on_batch(results[published:])
+            published = len(results)
+
     for pos, target in enumerate(targets, 1):
-        header = f"扫描 {pos}/{len(targets)}   {target.label}"
+        if hub.stop.is_set():
+            break
+        client = hub.for_source(target.source)
+        host = urlsplit(client.site).netloc
+        header = f"{host}   ·   扫描 {pos}/{len(targets)}   {target.label}"
         update(f"{header}   ·   累计 {len(results):,} 个文件")
         try:
-            for item in hub.files(target, lambda path, why: errors.append((target.label, path, why))):
+            for item in client.files(target, lambda path, why: errors.append((target.label, path, why))):
                 key = item.relative.casefold()
                 if key in seen:
                     if seen[key] != item:
@@ -384,11 +515,14 @@ def scan(hub, targets, update):
                 seen[key] = item
                 results.append(item)
                 if len(results) % 500 == 0:
+                    publish()
                     update(f"{header}   ·   累计 {len(results):,} 个文件")
         except Stopped:
             break
         except Exception as exc:
-            errors.append((target.label, target.subpath, friendly(exc)))
+            errors.append((target.label, target.subpath, f"{host} · {friendly(exc)}"))
+        finally:
+            publish()
     return results, errors
 
 

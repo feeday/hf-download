@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from hub import Hub, RemoteFile, Retryable, Stopped, Target
+from hub import Hub, RequestLimits, RemoteFile, Retryable, Stopped, Target
 from transfer import download, export_files, load_queue, locations, output_root, run_batch, save_queue
 
 DATA = b"0123456789abcdefgh" * 16000
@@ -86,7 +86,12 @@ class TransferTests(unittest.TestCase):
         self.root = output_root(temp.name)
         self.server.mode, self.server.requests = "normal", []
         self.hub = Hub(self.url, retries=1, timeout=5)
-        self.hub.stop.wait = lambda seconds: False
+        self.now = 0
+        def advance(seconds):
+            self.now += seconds
+            return False
+        self.hub.limits = RequestLimits(clock=lambda: self.now)
+        self.hub.stop.wait = advance
         self.item = file()
         self.dest, self.part = locations(self.root, self.item, self.url)
 
@@ -144,6 +149,7 @@ class TransferTests(unittest.TestCase):
         self.server.mode = "rate"
         download(self.hub, self.root, self.item)
         self.assertEqual(len(self.server.requests), 2)
+        self.assertGreaterEqual(self.now, 10)
 
     def test_pause_restart(self):
         def pause(n, state):

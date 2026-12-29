@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from urllib.error import HTTPError
 
-from hub import RemoteFile, Retryable, Stopped, checkpoint, friendly, KINDS, endpoint
+from hub import RemoteFile, Retryable, Stopped, checkpoint, friendly, KINDS, site_choice
 
 BLOCK = 512 * 1024
 
@@ -158,7 +158,7 @@ def run_batch(hub, root, indexed_files, workers, report):
             def progress(done, state):
                 report(index, done, state, "")
             try:
-                result = download(hub, root, item, progress)
+                result = download(hub.for_source(item.source), root, item, progress)
             except Stopped:
                 report(index, None, "暂停", "")
                 return
@@ -190,13 +190,13 @@ def write_json(path, data):
 
 
 def save_queue(path, site, folder, files, unfinished=True):
-    write_json(path, {"site": endpoint(site), "folder": str(folder), "unfinished": unfinished,
+    write_json(path, {"site": site_choice(site), "folder": str(folder), "unfinished": unfinished,
                       "files": [asdict(f) for f in files]})
 
 
 def load_queue(path):
     task = json.loads(path.read_text(encoding="utf-8"))
-    return (endpoint(task["site"]), task["folder"], [RemoteFile(**f) for f in task["files"]],
+    return (site_choice(task["site"]), task["folder"], [RemoteFile(**f) for f in task["files"]],
             bool(task["unfinished"]))
 
 
@@ -215,7 +215,7 @@ def write_csv(path, headers, rows):
 
 
 def export_files(path, rows):
-    write_csv(path, ["选择", "仓库类型", "仓库", "版本", "文件", "字节", "匹配词", "类型", "状态", "错误", "相对保存路径", "SHA256", "Git OID"],
+    write_csv(path, ["选择", "仓库类型", "仓库", "版本", "文件", "字节", "匹配词", "类型", "状态", "错误", "相对保存路径", "SHA256", "Git OID", "来源站点"],
               (("是" if selected else "否", KINDS[f.kind], f.repo, f.rev, f.path, f.size, hit,
-                f.category, state, error, f.relative, f.sha256, f.oid)
+                f.category, state, error, f.relative, f.sha256, f.oid, f.source)
                for f, selected, hit, state, error in rows))
